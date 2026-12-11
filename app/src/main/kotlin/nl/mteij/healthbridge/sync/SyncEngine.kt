@@ -184,14 +184,57 @@ class SyncEngine(
         val from = now.minus(Duration.ofDays(days.toLong()))
         var pageToken: String? = null
         var uploaded = 0
-        do {
-            val page = spec.read(client, from, now, pageToken)
-            batches(page.records.map { spec.encode(it) }).forEach { api.upload(spec.key, it); recordsSent += it.size; bump(spec) }
-            uploaded += page.records.size
-            pageToken = page.nextPageToken
-        } while (pageToken != null)
+        try {
+            do {
+                val page = spec.read(client, from, now, pageToken)
+                batches(page.records.map { spec.encode(it) }).forEach { api.upload(spec.key, it); recordsSent += it.size; bump(spec) }
+                uploaded += page.records.size
+                pageToken = page.nextPageToken
+                // Health Connect can return an empty token instead of null when paging is done.
+            } while (!pageToken.isNullOrEmpty())
+        } catch (e: IllegalArgumentException) {
+            // Health Connect validates every record it returns: one record whose start is not before
+            // its end (or whose count is out of range) fails the whole page with
+            // "startTime must be before endTime". The query range is valid, so a single bad record
+            // blocks that type forever. Re-read a day at a time and skip only the window holding it.
+            log.warn("A stored record is invalid (${e.message}); re-reading day by day", spec.key)
+            uploaded += readDayByDay(client, spec, from, now)
+        }
         prefs.setChangesToken(spec.key, changesToken)
         log.info("Initial import: $uploaded records from the last $days days", spec.key)
+        return uploaded
+    }
+
+    /**
+     * Reads [from]..[to] in one-day windows so a single malformed record costs one day, not the
+     * whole history. Only reached after a rejected page; a clean read never gets here.
+     */
+    private suspend fun readDayByDay(
+        client: androidx.health.connect.client.HealthConnectClient,
+        spec: Spec<out androidx.health.connect.client.records.Record>,
+        from: Instant,
+        to: Instant,
+    ): Int {
+        var uploaded = 0
+        var skipped = 0
+        var start = from
+        while (start.isBefore(to)) {
+            val end = minOf(start.plus(Duration.ofDays(1)), to)
+            var pageToken: String? = null
+            try {
+                do {
+                    val page = spec.read(client, start, end, pageToken)
+                    batches(page.records.map { spec.encode(it) }).forEach { api.upload(spec.key, it); recordsSent += it.size; bump(spec) }
+                    uploaded += page.records.size
+                    pageToken = page.nextPageToken
+                } while (!pageToken.isNullOrEmpty())
+            } catch (e: IllegalArgumentException) {
+                skipped += 1
+                log.warn("Skipped the day starting $start: ${e.message}", spec.key)
+            }
+            start = end
+        }
+        if (skipped > 0) log.warn("Skipped $skipped day(s) that hold an unreadable record", spec.key)
         return uploaded
     }
 
